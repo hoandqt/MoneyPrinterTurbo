@@ -94,22 +94,98 @@ class MaterialInfo:
     source_info: Optional[dict[str, Any]] = None
 
 
+_COLOR_PATTERN = r"^#[0-9a-fA-F]{6}$"
+
+
+class SceneTemplateSolidConfig(BaseModel):
+    color: str = Field(pattern=_COLOR_PATTERN)
+
+
+class SceneTemplateGradientStop(BaseModel):
+    color: str = Field(pattern=_COLOR_PATTERN)
+    position: float = Field(ge=0, le=100)
+
+
+class SceneTemplateGradientConfig(BaseModel):
+    kind: Literal["linear", "radial"] = "linear"
+    angle: float = Field(default=135, ge=0, le=359)
+    stops: list[SceneTemplateGradientStop] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def _check_stops_sorted(self):
+        positions = [s.position for s in self.stops]
+        if positions != sorted(positions):
+            raise ValueError("gradient stops must be sorted by position")
+        return self
+
+
+class SceneTemplateImageConfig(BaseModel):
+    fit: Literal["cover", "contain"] = "cover"
+    background_color: str = Field(default="#000000", pattern=_COLOR_PATTERN)
+    opacity: float = Field(default=100, ge=0, le=100)
+    motion: Literal["zoom", "pan", "static"] = "zoom"
+    zoom_direction: Literal["in", "out", "random"] = "in"
+    motion_direction: Literal["left", "right", "up", "down", "random"] = "random"
+    motion_amount: float = Field(default=3, ge=0, le=30)
+
+
+class SceneTemplateVideoConfig(BaseModel):
+    fit: Literal["cover", "contain"] = "cover"
+    trim_start_ms: int = Field(default=0, ge=0)
+    trim_end_ms: Optional[int] = Field(default=None, ge=1)
+    loop: bool = True
+    freeze_last_frame: bool = False
+    speed: float = Field(default=1, ge=0.25, le=4)
+
+    @model_validator(mode="after")
+    def _check_trim_window(self):
+        if self.trim_end_ms is not None and self.trim_end_ms <= self.trim_start_ms:
+            raise ValueError("trim_end_ms must be after trim_start_ms")
+        return self
+
+
+_TEMPLATE_CONFIG_MODELS = {
+    "solid": SceneTemplateSolidConfig,
+    "gradient": SceneTemplateGradientConfig,
+    "image": SceneTemplateImageConfig,
+    "video": SceneTemplateVideoConfig,
+}
+
+
+class SceneTemplatePayload(BaseModel):
+    """A native scene template as Renderify sends it: the type
+    plus its validated config. Image/video configs reference
+    their asset through the timeline item's file, not the
+    config, so asset_id is not part of the fork contract."""
+
+    type: Literal["solid", "gradient", "image", "video"]
+    config: dict = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_config_for_type(self):
+        model = _TEMPLATE_CONFIG_MODELS[self.type]
+        self.config = model(**self.config).model_dump()
+        return self
+
+
 class SceneTimelineItem(BaseModel):
     """One scene of a scene-timeline render (Renderify Scene
     Templates): an exact duration filled by an uploaded local
-    file, or left empty on a solid background color. The file is
-    a bare filename resolved under storage/local_videos, like
-    video_materials urls."""
+    file, left empty on a solid background color, or filled by
+    a native scene template. The file is a bare filename
+    resolved under storage/local_videos, like video_materials
+    urls."""
 
     scene_id: str
     duration_ms: int = Field(ge=1)
-    source: Literal["stock", "empty"]
+    source: Literal["stock", "empty", "template"]
     file: Optional[str] = None
-    background_color: str = Field(default="#000000", pattern=r"^#[0-9a-fA-F]{6}$")
+    background_color: str = Field(default="#000000", pattern=_COLOR_PATTERN)
+    template: Optional[SceneTemplatePayload] = None
 
     @model_validator(mode="after")
     def _check_file_matches_source(self):
-        if self.source == "stock":
+        def bare_filename() -> str:
             name = (self.file or "").strip()
             if (
                 not name
@@ -118,11 +194,26 @@ class SceneTimelineItem(BaseModel):
                 or ".." in name
             ):
                 raise ValueError(
-                    "stock scenes require a bare local filename in file"
+                    "scenes with media require a bare local filename in file"
                 )
-            self.file = name
-        elif self.file is not None:
-            raise ValueError("empty scenes must not carry a file")
+            return name
+
+        if self.source == "stock":
+            if self.template is not None:
+                raise ValueError("stock scenes must not carry a template")
+            self.file = bare_filename()
+        elif self.source == "empty":
+            if self.template is not None:
+                raise ValueError("empty scenes must not carry a template")
+            if self.file is not None:
+                raise ValueError("empty scenes must not carry a file")
+        else:
+            if self.template is None:
+                raise ValueError("template scenes require a template payload")
+            if self.template.type in ("image", "video"):
+                self.file = bare_filename()
+            elif self.file is not None:
+                raise ValueError("solid/gradient template scenes must not carry a file")
         return self
 
 
