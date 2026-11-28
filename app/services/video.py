@@ -1378,6 +1378,68 @@ def _run_scene_ffmpeg(command: list[str], scene_id: str, timeout_seconds: float)
         )
 
 
+def _hex_to_rgb(color: str) -> tuple[int, int, int]:
+    value = str(color or "#000000").lstrip("#")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _render_gradient_png(config: dict, width: int, height: int, out_path: str) -> str:
+    """Render a CSS-style gradient (linear by angle, or radial
+    from the center) to a PNG at the exact output size."""
+    stops = sorted(config.get("stops") or [], key=lambda s: float(s["position"]))
+    positions = np.array([float(s["position"]) / 100.0 for s in stops])
+    colors = np.array([_hex_to_rgb(s["color"]) for s in stops], dtype=float)
+
+    ys, xs = np.mgrid[0:height, 0:width].astype(float)
+    cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
+    if config.get("kind") == "radial":
+        max_dist = math.hypot(cx, cy) or 1.0
+        t = np.hypot(xs - cx, ys - cy) / max_dist
+    else:
+        rad = math.radians(float(config.get("angle", 135)))
+        dx, dy = math.sin(rad), -math.cos(rad)
+        extent = abs(width * dx) + abs(height * dy) or 1.0
+        t = ((xs - cx) * dx + (ys - cy) * dy) / extent + 0.5
+    t = np.clip(t, 0.0, 1.0)
+
+    channels = [
+        np.interp(t.ravel(), positions, colors[:, channel]).reshape(height, width)
+        for channel in range(3)
+    ]
+    image = Image.fromarray(np.stack(channels, axis=-1).astype(np.uint8), mode="RGB")
+    image.save(out_path, format="PNG")
+    return out_path
+
+
+def _template_fit_filter(width: int, height: int, fit: str, background_color: str) -> str:
+    if fit == "contain":
+        pad_color = "0x" + str(background_color or "#000000").lstrip("#")
+        return (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:{pad_color}"
+        )
+    return (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height}"
+    )
+
+
+def _precomposite_template_image(source_path: str, config: dict, out_path: str) -> str:
+    """Flatten a template image over its background color at the
+    configured opacity, so the motion renderer sees the final
+    still."""
+    with Image.open(source_path) as opened:
+        image = opened.convert("RGBA")
+    canvas = Image.new("RGB", image.size, _hex_to_rgb(config.get("background_color", "#000000")))
+    canvas.paste(image, mask=image.split()[3])
+    opacity = float(config.get("opacity", 100)) / 100.0
+    if opacity < 1.0:
+        flat_background = Image.new("RGB", image.size, _hex_to_rgb(config.get("background_color", "#000000")))
+        canvas = Image.blend(flat_background, canvas, opacity)
+    canvas.save(out_path, format="PNG")
+    return out_path
+
+
 def _render_scene_segment(
     scene,
     frames: int,
@@ -1420,6 +1482,30 @@ def _render_scene_segment(
                 "-c:v", codec,
             ] + encode + [staged]
 
+        if scene.source == "template":
+            template = scene.template
+            config = dict(template.config or {})
+            segment_dir = os.path.dirname(segment_path)
+            if template.type == "solid":
+                color = "0x" + str(config.get("color") or "#000000").lstrip("#")
+                return base + [
+                    "-f", "lavfi",
+                    "-i", f"color=c={color}:s={width}x{height}:r={_SCENE_TIMELINE_FPS}",
+                    "-vf", _BT709_VIDEO_FILTER,
+                    "-c:v", codec,
+                ] + encode + [staged]
+            if template.type == "gradient":
+                gradient_png = _render_gradient_png(
+                    config, width, height,
+                    os.path.join(segment_dir, f"gradient-{scene_id}.png"),
+                )
+                return base + [
+                    "-loop", "1",
+                    "-i", gradient_png,
+                    "-vf", f"fps={_SCENE_TIMELINE_FPS},setsar=1,{_BT709_VIDEO_FILTER}",
+                    "-c:v", codec,
+                ] + encode + [staged]
+
         local_videos_dir = utils.storage_dir("local_videos", create=True)
         if not os.path.isfile(os.path.join(local_videos_dir, str(scene.file or ""))):
             raise RuntimeError(
@@ -1433,6 +1519,57 @@ def _render_scene_segment(
             raise RuntimeError(
                 f"scene {scene_id}: unsafe scene file {scene.file!r}"
             ) from exc
+
+        if scene.source == "template":
+            config = dict(scene.template.config or {})
+            template_fit = _template_fit_filter(
+                width, height, str(config.get("fit") or "cover"),
+                str(config.get("background_color") or "#000000"),
+            )
+            if scene.template.type == "image":
+                still_path = _precomposite_template_image(
+                    source_path, config,
+                    os.path.join(os.path.dirname(segment_path), f"template-image-{scene_id}.png"),
+                )
+                rendered = render_image_zoom_video(
+                    still_path,
+                    image_motion=ImageMotion(str(config.get("motion") or "zoom")),
+                    zoom_direction=str(config.get("zoom_direction") or "in"),
+                    motion_direction=str(config.get("motion_direction") or "random"),
+                    motion_amount=int(round(float(config.get("motion_amount", 3)))),
+                    duration_frames=frames,
+                    output_dir=os.path.dirname(segment_path),
+                )
+                return base + [
+                    "-stream_loop", "-1",
+                    "-i", rendered,
+                    "-vf", f"{template_fit},fps={_SCENE_TIMELINE_FPS},setsar=1,{_BT709_VIDEO_FILTER}",
+                    "-c:v", codec,
+                ] + encode + [staged]
+
+            # Video template: trim window, then speed, then fill
+            # the exact scene length by looping or holding the
+            # last frame (the exact-duration contract requires a
+            # fill; freeze_last_frame and the no-loop fallback
+            # both hold).
+            trim_start = int(config.get("trim_start_ms") or 0) / 1000.0
+            trim_end = config.get("trim_end_ms")
+            trim_filter = f"trim=start={trim_start:g}"
+            if trim_end is not None:
+                trim_filter += f":end={int(trim_end) / 1000.0:g}"
+            speed = float(config.get("speed") or 1)
+            chain = f"{trim_filter},setpts=(PTS-STARTPTS)/{speed:g}"
+            command = base
+            if config.get("loop", True):
+                command = command + ["-stream_loop", "-1"]
+            else:
+                scene_seconds = frames / _SCENE_TIMELINE_FPS
+                chain += f",tpad=stop_mode=clone:stop_duration={scene_seconds:g}"
+            return command + [
+                "-i", source_path,
+                "-vf", f"{chain},{template_fit},fps={_SCENE_TIMELINE_FPS},setsar=1,{_BT709_VIDEO_FILTER}",
+                "-c:v", codec,
+            ] + encode + [staged]
 
         if utils.parse_extension(source_path) in const.FILE_TYPE_IMAGES:
             rendered = render_image_zoom_video(
