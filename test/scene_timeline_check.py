@@ -116,6 +116,55 @@ def main():
         assert "7000" in str(exc) and "9000" in str(exc), exc
         print(f"oversized delta: {exc} — OK")
 
+    template_scenes = [
+        SceneTimelineItem(scene_id="t1", duration_ms=1000, source="template",
+                          template={"type": "solid", "config": {"color": "#224466"}}),
+        SceneTimelineItem(scene_id="t2", duration_ms=1000, source="template",
+                          template={"type": "gradient", "config": {
+                              "kind": "linear", "angle": 180,
+                              "stops": [{"color": "#000000", "position": 0},
+                                        {"color": "#ffffff", "position": 100}]}}),
+        SceneTimelineItem(scene_id="t3", duration_ms=1000, source="template",
+                          file="check-still.png",
+                          template={"type": "image", "config": {
+                              "opacity": 50, "motion": "static",
+                              "background_color": "#000000"}}),
+        SceneTimelineItem(scene_id="t4", duration_ms=2000, source="template",
+                          file="check-clip.mp4",
+                          template={"type": "video", "config": {
+                              "trim_start_ms": 500, "trim_end_ms": 1500,
+                              "speed": 2, "loop": True}}),
+    ]
+    template_combined = os.path.join(work, "templates.mp4")
+    video.combine_scene_timeline(template_combined, template_scenes, narration, threads=2)
+    info = probe(template_combined)
+    assert info["nb_read_frames"] == "150", info
+    assert info["pix_fmt"] == "yuv420p", info
+    print(f"template path: {info['nb_read_frames']} frames for 5s of templates — OK")
+
+    gradient_frame = os.path.join(work, "gradient-frame.png")
+    ffmpeg("-ss", "1.5", "-i", template_combined, "-frames:v", "1", gradient_frame)
+    from PIL import Image
+    with Image.open(gradient_frame) as frame:
+        rgb = frame.convert("RGB")
+        top = rgb.getpixel((rgb.width // 2, 5))
+        bottom = rgb.getpixel((rgb.width // 2, rgb.height - 6))
+    assert sum(bottom) > sum(top) + 300, (top, bottom)
+    print(f"gradient direction: top {top} darker than bottom {bottom} — OK")
+
+    try:
+        video.combine_scene_timeline(
+            os.path.join(work, "bad-template.mp4"),
+            [SceneTimelineItem(scene_id="gone2", duration_ms=1000, source="template",
+                               file="nope.mp4",
+                               template={"type": "video", "config": {}})],
+            narration,
+        )
+        raise AssertionError("missing template file did not raise")
+    except RuntimeError as exc:
+        assert "gone2" in str(exc), exc
+        print(f"missing template file: {exc} — OK")
+
     legacy = os.path.join(work, "legacy.mp4")
     video.combine_videos(
         combined_video_path=legacy,

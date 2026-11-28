@@ -1551,23 +1551,41 @@ def _render_scene_segment(
             # the exact scene length by looping or holding the
             # last frame (the exact-duration contract requires a
             # fill; freeze_last_frame and the no-loop fallback
-            # both hold).
+            # both hold). The trim renders to a temp clip first:
+            # a trim filter over a stream_loop input would cut
+            # the whole looped stream at the trim end instead of
+            # repeating the window.
             trim_start = int(config.get("trim_start_ms") or 0) / 1000.0
             trim_end = config.get("trim_end_ms")
             trim_filter = f"trim=start={trim_start:g}"
             if trim_end is not None:
                 trim_filter += f":end={int(trim_end) / 1000.0:g}"
             speed = float(config.get("speed") or 1)
-            chain = f"{trim_filter},setpts=(PTS-STARTPTS)/{speed:g}"
+            trimmed_path = os.path.join(
+                os.path.dirname(segment_path), f"template-video-{scene_id}.mp4"
+            )
+            _run_scene_ffmpeg(
+                base + [
+                    "-i", source_path,
+                    "-vf", f"{trim_filter},setpts=(PTS-STARTPTS)/{speed:g},fps={_SCENE_TIMELINE_FPS},setsar=1",
+                    "-an",
+                    "-c:v", codec,
+                    "-pix_fmt", "yuv420p",
+                    trimmed_path,
+                ],
+                scene_id,
+                timeout_seconds,
+            )
             command = base
+            chain = ""
             if config.get("loop", True):
                 command = command + ["-stream_loop", "-1"]
             else:
                 scene_seconds = frames / _SCENE_TIMELINE_FPS
-                chain += f",tpad=stop_mode=clone:stop_duration={scene_seconds:g}"
+                chain = f"tpad=stop_mode=clone:stop_duration={scene_seconds:g},"
             return command + [
-                "-i", source_path,
-                "-vf", f"{chain},{template_fit},fps={_SCENE_TIMELINE_FPS},setsar=1,{_BT709_VIDEO_FILTER}",
+                "-i", trimmed_path,
+                "-vf", f"{chain}{template_fit},fps={_SCENE_TIMELINE_FPS},setsar=1,{_BT709_VIDEO_FILTER}",
                 "-c:v", codec,
             ] + encode + [staged]
 
