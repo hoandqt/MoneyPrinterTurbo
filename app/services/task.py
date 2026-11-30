@@ -829,6 +829,14 @@ def get_video_materials(
     codex_image_context: codex_image.CodexImageContext | None = None,
 ):
     if params.video_source == "local":
+        if params.scene_timeline:
+            # Scene-timeline renders resolve each scene's file
+            # (or color/template) themselves in
+            # combine_scene_timeline; an all-template or
+            # all-empty timeline legitimately has no
+            # video_materials at all.
+            logger.info("\n\n## scene timeline: local materials not required")
+            return []
         logger.info("\n\n## preprocess local materials")
         materials = video.preprocess_video(
             materials=params.video_materials,
@@ -1983,7 +1991,7 @@ def _run_pipeline(
         **({"jalapeno_video_endpoint": jalapeno_video_endpoint}
            if jalapeno_video_endpoint is not None else {}),
     )
-    if not downloaded_videos:
+    if not downloaded_videos and not params.scene_timeline:
         return _mark_task_failed(
             task_id,
             "materials",

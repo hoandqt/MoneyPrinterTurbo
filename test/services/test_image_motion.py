@@ -72,6 +72,24 @@ def test_task_passes_motion_to_local_and_generated_images(motion):
         assert download.call_args.kwargs["image_motion"] == motion
 
 
+def test_local_scene_timeline_needs_no_video_materials():
+    params = VideoParams(
+        video_subject="test",
+        video_source="local",
+        video_materials=[],
+        scene_timeline=[{
+            "scene_id": "s1",
+            "duration_ms": 1000,
+            "source": "empty",
+            "file": None,
+            "background_color": "#000000",
+        }],
+    )
+    with patch.object(video, "preprocess_video") as preprocess:
+        assert task.get_video_materials("timeline-test", params, [], 1) == []
+        preprocess.assert_not_called()
+
+
 def test_generated_image_motion_reaches_renderer_without_extra_paid_requests(tmp_path):
     item = MaterialInfo(provider="openai_image", url=str(tmp_path / "scene.png"), duration=2)
     with (
