@@ -2644,6 +2644,17 @@ def render_image_zoom_video(
             close_clip(final_clip)
         os.replace(temp_path, video_file)
         temp_path = ""
+        # mkstemp publishes 0600; the PHP app (www-data) must copy
+        # rendered image clips into the footage-review holding dir,
+        # so make the clip world-readable like the scene segments.
+        # Best-effort: a chmod failure warns, never fails the render.
+        try:
+            os.chmod(video_file, 0o644)
+        except OSError as exc:
+            logger.warning(
+                f"failed to make rendered image clip world-readable: "
+                f"path={video_file}, error={type(exc).__name__}, detail={exc}"
+            )
         return video_file
     finally:
         close_clip(clip)

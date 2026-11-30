@@ -106,6 +106,41 @@ def test_generated_image_motion_reaches_renderer_without_extra_paid_requests(tmp
     assert render.call_args.kwargs["image_motion"] == "static"
 
 
+def test_pixabay_images_use_cache_directory_by_default(tmp_path):
+    # An empty material_directory must reach _save_pixabay_image
+    # unchanged so the still (and its rendered clip) land in
+    # cache_videos/, where the TOOLS footage-review staging looks.
+    # The task-dir default this replaced made image-scene reviews
+    # fail with "footage is missing for review".
+    item = MaterialInfo(provider="pixabay", url="https://cdn.example/img.jpg", duration=5)
+    image_path = str(tmp_path / "img-test.jpg")
+    clip_path = str(tmp_path / "img-test.pan-pleft-a3-x.mp4")
+    with (
+        patch.dict(config.app, {"material_directory": ""}),
+        patch.object(material, "search_images_pixabay", return_value=[item]),
+        patch.object(material, "_save_pixabay_image", return_value=image_path) as save,
+        patch.object(material, "_render_pixabay_image_video", return_value=clip_path),
+        patch.object(material, "_persist_material_sources"),
+    ):
+        paths = material.download_videos(
+            "pixabay-image-test", ["river"], source="pixabay_images",
+            audio_duration=5, max_clip_duration=5,
+            image_motion="pan", motion_direction="random", motion_amount=3,
+        )
+    assert paths == [clip_path]
+    assert save.call_args.args[1] == ""
+
+
+def test_rendered_image_clip_is_world_readable(tmp_path):
+    # mkstemp publishes 0600; the PHP worker copies rendered image
+    # clips into the review holding dir, so the render must chmod
+    # 0644 like the scene segments do.
+    source = tmp_path / "scene.png"
+    Image.new("RGB", (64, 64), "red").save(source)
+    output = video.render_image_zoom_video(str(source), 0.2, image_motion="static")
+    assert Path(output).stat().st_mode & 0o777 == 0o644
+
+
 def test_invalid_motion_is_rejected_before_paid_image_generation():
     with patch.object(material, "generate_images_openai") as generate:
         with pytest.raises(ValueError, match="ImageMotion"):

@@ -2369,8 +2369,12 @@ def _download_videos_pixabay_images_on_demand(
     空列表，任务层据此把任务标为失败（TOOLS 侧随即退款）。
     """
     image_motion = ImageMotion(image_motion)
-    if not material_directory:
-        material_directory = utils.task_dir(task_id)
+    # An empty material_directory must stay empty: _save_pixabay_image
+    # then falls back to cache_videos/, the same cache the stock-video
+    # branch writes to. The TOOLS footage-review staging copies clips
+    # out of the cache dirs by filename, so image materials rendered
+    # into the task dir are invisible to it and the review fails with
+    # "footage is missing for review".
 
     video_paths: List[str] = []
     material_sources: list[dict[str, Any]] = []
